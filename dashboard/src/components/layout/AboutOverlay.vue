@@ -10,6 +10,8 @@
   import { afterSplash } from '@/utils/splash'
 
   const open = defineModel<boolean>({ default: false })
+  // Looked up here, not in the template: vue-tsc 3.3.14 mis-types ICONS['chevron-right'] in this one template.
+  const CHEVRON = ICONS['chevron-right']
 
   const SEEN_KEY = 'hw-seen-about'
   const AUTO_DISMISS_MS = 5200
@@ -230,7 +232,7 @@
             stroke-linejoin="round"
             aria-hidden="true"
           >
-            <path :d="ICONS['chevron-right']" fill="currentColor" />
+            <path :d="CHEVRON" fill="currentColor" />
           </svg>
         </button>
         <div v-if="autoOpened" class="intro-hint" :class="{ stopped: !autoDismissing }">
