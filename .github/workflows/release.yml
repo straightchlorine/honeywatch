@@ -241,6 +241,10 @@ jobs:
           EOF
           chmod 600 ~/.ssh/key ~/.ssh/known_hosts ~/.ssh/config
 
+      # `up` removes the old api and ingestor before api-migrate starts; with the
+      # new ingestor reading the log from its end: events happening in between
+      # are lost.
+      # Migrating first, while the old ingestor writes; api stops to free memory.
       - name: Roll out to honeypot over tailnet
         run: |
           set -euo pipefail
@@ -250,6 +254,8 @@ jobs:
             cd /opt/honeywatch
             export API_VERSION='${TAG}' INGESTOR_VERSION='${TAG}'
             docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml stop api
+            docker compose -f docker-compose.prod.yml run --rm -T --no-deps api-migrate || { docker start honeywatch-api; exit 1; }
             docker compose -f docker-compose.prod.yml up -d --remove-orphans
           "
 
