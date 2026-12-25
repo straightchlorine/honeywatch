@@ -2,10 +2,16 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import pytest
+from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import Session
+
 from src.models.command import Command
 from src.models.download import Download
 from src.models.geo_location import GeoLocation
 from src.models.session import Session as HoneypotSession
+from src.services.sessions.filters import order_clauses, ordered_ids
 from tests.conftest import make_counter_session
 
 
@@ -212,8 +218,8 @@ def test_list_sessions_summary_exposes_counters_and_interest(
         "client_version",
     ):
         assert field in by_id["sess-001"]
-    assert by_id["sess-001"]["n_commands"] == 0
-    assert by_id["sess-001"]["interest"] == 0
+    assert by_id["sess-001"]["n_commands"] == 1
+    assert by_id["sess-001"]["interest"] == 2 + 5  # one command, one download
 
 
 def test_list_sessions_sort_interest(client: Any, db_session: Any) -> None:
@@ -733,3 +739,26 @@ def test_list_sessions_page_cap_covers_every_reachable_page(client: Any) -> None
     assert client.get("/api/v1/sessions/?per_page=40&page=13576").status_code == 200
     assert client.get("/api/v1/sessions/?per_page=40&page=50000").status_code == 200
     assert client.get("/api/v1/sessions/?per_page=40&page=50001").status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("sort", "index"),
+    [
+        ("interest", "ix_sessions_interest"),
+        ("active", "ix_sessions_n_commands"),
+        ("duration", "ix_sessions_duration"),
+    ],
+)
+def test_each_indexed_sort_can_use_its_index(
+    db_session: Session, sort: str, index: str
+) -> None:
+    """A sort key that stops matching its index falls back to sorting every session."""
+    inner, keys = ordered_ids(sort, None)
+    stmt = inner.order_by(*order_clauses([k[0] for k in keys], keys)).limit(1)
+    sql = stmt.compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    db_session.execute(text("SET LOCAL enable_sort = off"))
+    plan = db_session.execute(text(f"EXPLAIN {sql}")).scalars().all()
+    assert any(index in line for line in plan)

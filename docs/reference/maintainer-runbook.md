@@ -47,13 +47,20 @@ The rollout strips the leading `v` and runs on the honeypot:
 cd /opt/honeywatch
 export API_VERSION='0.7.2' INGESTOR_VERSION='0.7.2'
 docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml stop api
+docker compose -f docker-compose.prod.yml run --rm -T --no-deps api-migrate
 docker compose -f docker-compose.prod.yml up -d --remove-orphans
 ```
 
-That `up` runs the migration: `api` and `ingestor` depend on `api-migrate`
-completing successfully. Only the api and ingestor images are deployed; the
-dashboard is built and signed but not rolled out, and Cowrie is a pinned
-upstream image untouched by releases.
+The migration runs before `up`, because `up` removes the old `api` and
+`ingestor` first and only then starts `api-migrate`.
+
+This is so that old ingestor keeps on writing until the swap, as the new ingestor
+reads the Cowrie log from its end.
+
+For low CPU hosts API is stopped to leave Postgres its memory - in case the migration
+fails, it is started again and the rollout ends there. For hosts with high CPU/memory
+turning the API off brings hardly any benefit, so it may be skipped.
 
 !!! warning "Rollout is fire-and-forget"
     No remote health probe, no automatic rollback. A hard startup failure
@@ -100,6 +107,11 @@ Hence the rule: every production migration stays backwards compatible with
 the previous release. Additive DDL only, no `DROP`, no incompatible type
 change. A rollback then leaves the schema ahead of the code without breaking
 it.
+
+A rolled-back ingestor may not keep every counter on `sessions`. The current one
+recounts logins and client versions for the last 7 days when it starts. After a
+longer rollback, run `alembic stamp c7d9e1f3a5b8` and `alembic upgrade head` from
+the new image to repeat the backfill, then restart the ingestor.
 
 If a migration must be undone, run the downgrade from the **new** image, which
 is the only one with both revisions on disk, then swap:

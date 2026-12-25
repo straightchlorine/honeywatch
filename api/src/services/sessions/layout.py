@@ -31,9 +31,6 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
 
-from src.models.auth_attempt import AuthAttempt
-from src.models.session import Session
-from src.models.ssh_client import SshClient
 from src.services.sessions.common import RUN_MIN
 from src.services.sessions.filters import order_clauses
 from src.services.sessions.window import ordered_window, story
@@ -217,19 +214,8 @@ def build_layout(
     as_of = datetime.now(timezone.utc)
     stmt, keys = ordered_window(conditions, sort, order, as_of)
 
-    # which session tried to log in; single row per session
-    authed = select(AuthAttempt.session_id).distinct().subquery()
-
     # Attaching the story hash. It matches identical sessions.
-    k = (
-        # adding it to selects
-        stmt.add_columns(story(authed.c.session_id.is_not(None), as_of).label("story"))
-        # joining the SshClient for the story hash generation
-        .outerjoin(SshClient, SshClient.session_id == Session.id)
-        # joining the unique session log in attempts to the main sid
-        .outerjoin(authed, authed.c.session_id == Session.id)
-        .subquery("k")
-    )
+    k = stmt.add_columns(story(as_of).label("story")).subquery("k")
 
     # k is already ordered; this is a regular list, something like this:
     # [desc(k.c.o0), desc(k.c.o1)]

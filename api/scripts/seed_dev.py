@@ -155,14 +155,17 @@ def child_rows(
     rng: random.Random,
     sessions: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Auth attempts (~1 per session) and commands (for a fraction of them)."""
+    """Auth attempts (~1 per session) and commands (for a fraction of them).
+
+    Also sets the counters on `sessions` that the ingestor would keep.
+    """
     auth: list[dict[str, Any]] = []
     cmds: list[dict[str, Any]] = []
     for s in sessions:
         sid = s["id"]
         started = s["started_at"]
-        # ~1 attempt per session (matches prod's auth ~ sessions ratio): mostly
-        # one, a few with none, a rare double. Avg ~0.98.
+        # ~1 attempt per session (matches prod's auth ~ sessions ratio):
+        # the average across the db amounts to about ~0.98.
         roll = rng.random()
         n_auth = 0 if roll < 0.04 else 2 if roll > 0.98 else 1
         for j in range(n_auth):
@@ -175,16 +178,21 @@ def child_rows(
                     "timestamp": started + timedelta(seconds=j + rng.uniform(0, 2)),
                 }
             )
-        if rng.random() < 0.3:
-            for k in range(rng.randint(1, 3)):
-                cmds.append(
-                    {
-                        "session_id": sid,
-                        "input": rng.choice(COMMANDS),
-                        "success": True,
-                        "timestamp": started + timedelta(seconds=5 + k),
-                    }
-                )
+        accepted = sum(a["success"] for a in auth[len(auth) - n_auth :])
+        n_cmds = rng.randint(1, 3) if rng.random() < 0.3 else 0
+        s["n_auth_attempts"] = n_auth
+        s["n_auth_success"] = accepted
+        s["auth_success"] = accepted > 0
+        s["n_commands"] = n_cmds
+        for k in range(n_cmds):
+            cmds.append(
+                {
+                    "session_id": sid,
+                    "input": rng.choice(COMMANDS),
+                    "success": True,
+                    "timestamp": started + timedelta(seconds=5 + k),
+                }
+            )
     return auth, cmds
 
 

@@ -60,8 +60,8 @@ not, so on the self-hosting path the names are yours to choose.
 | `FLASK_SECRET_KEY` | api | none | Required. `ENVIRONMENT=development` enables an insecure fallback. |
 | `LOG_LEVEL` | api | `INFO` | Not passed by the compose file. |
 | `LOG_FORMAT` | api | `json` in production, `text` otherwise | Not passed by the compose file. |
-| `GUNICORN_WORKERS` | api | `2` | Not passed by the compose file. |
-| `GUNICORN_THREADS` | api | `4` | |
+| `GUNICORN_WORKERS` | api | `1` | Not passed by the compose file. Each worker keeps its own Sessions cache. |
+| `GUNICORN_THREADS` | api | `8` | |
 | `GUNICORN_TIMEOUT` | api | `30` | Seconds. |
 | `GUNICORN_GRACEFUL_TIMEOUT` | api | `30` | Seconds. |
 

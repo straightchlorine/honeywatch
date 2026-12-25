@@ -7,7 +7,6 @@ from typing import Any
 from sqlalchemy import BigInteger, ColumnElement, cast, func, nulls_last, select, true
 from sqlalchemy.orm import Session as DbSession
 
-from src.models.auth_attempt import AuthAttempt
 from src.models.geo_location import GeoLocation
 from src.models.session import Session
 from src.services.stats.activity import activity
@@ -16,6 +15,7 @@ from src.services.stats.common import (
     UNKNOWN_COUNTRY,
     country_match,
     require_one_of,
+    sessions_per_ip,
 )
 from src.services.stats.credentials import top_credentials
 from src.services.stats.map_deck import map_cities
@@ -35,15 +35,6 @@ VALID_COUNTRY_SORTS = frozenset({"sessions", "ips", "attempts", "success_rate"})
 UNKNOWN_COUNTRY_NAME = "Unknown"
 
 
-def _sessions_per_ip():
-    """Sessions aggregated per source IP."""
-    return (
-        select(Session.src_ip, func.count().label("cnt"))
-        .group_by(Session.src_ip)
-        .subquery()
-    )
-
-
 def _direction(col: ColumnElement[Any], resolved_order: str) -> ColumnElement[Any]:
     """asc()/desc() for one column; every sort key routes through this so the
     four order_by branches cannot drift apart."""
@@ -52,7 +43,7 @@ def _direction(col: ColumnElement[Any], resolved_order: str) -> ColumnElement[An
 
 def top_countries(db: DbSession, top_n: int = DEFAULT_TOP_N) -> list[TopCountryDict]:
     """Top-N countries by session count; unresolved IPs use UNKNOWN_COUNTRY."""
-    per_ip = _sessions_per_ip()
+    per_ip = sessions_per_ip()
     country_code = func.coalesce(GeoLocation.country_code, UNKNOWN_COUNTRY).label(
         "country_code"
     )
@@ -80,53 +71,19 @@ def country_breakdown(
     require_one_of(sort, VALID_COUNTRY_SORTS, "sort")
 
     # Pre-aggregate per src_ip to reduce geo join cardinality.
-    per_ip = _sessions_per_ip()
-    sess_cc = func.coalesce(GeoLocation.country_code, UNKNOWN_COUNTRY).label(
+    per_ip = sessions_per_ip()
+    country_code = func.coalesce(GeoLocation.country_code, UNKNOWN_COUNTRY).label(
         "country_code"
     )
-    sess_country = func.coalesce(GeoLocation.country, UNKNOWN_COUNTRY_NAME).label(
-        "country"
-    )
-    sess_agg = (
-        select(
-            sess_cc,
-            sess_country,
-            cast(func.sum(per_ip.c.cnt), BigInteger).label("sessions"),
-            func.count().label("distinct_ips"),
-        )
-        .select_from(per_ip)
-        .outerjoin(GeoLocation, GeoLocation.ip == per_ip.c.src_ip)
-        .group_by(sess_cc, sess_country)
-        .subquery()
-    )
+    country = func.coalesce(GeoLocation.country, UNKNOWN_COUNTRY_NAME).label("country")
+    sessions = cast(func.sum(per_ip.c.cnt), BigInteger).label("sessions")
+    distinct_ips = func.count().label("distinct_ips")
+    attempts = cast(func.sum(per_ip.c.attempts), BigInteger).label("attempts")
+    successful = cast(func.sum(per_ip.c.successful), BigInteger).label("successful")
 
-    # One pass grouped by country.
-    auth_cc = func.coalesce(GeoLocation.country_code, UNKNOWN_COUNTRY).label(
-        "country_code"
-    )
-    auth_agg = (
-        select(
-            auth_cc,
-            cast(func.count(), BigInteger).label("attempts"),
-            cast(func.count().filter(AuthAttempt.success.is_(True)), BigInteger).label(
-                "successful"
-            ),
-        )
-        .select_from(AuthAttempt)
-        .join(Session, Session.id == AuthAttempt.session_id)
-        .outerjoin(GeoLocation, GeoLocation.ip == Session.src_ip)
-        .group_by(auth_cc)
-        .subquery()
-    )
-
-    sessions = sess_agg.c.sessions
-    distinct_ips = sess_agg.c.distinct_ips
-    attempts = func.coalesce(auth_agg.c.attempts, 0).label("attempts")
-    successful = func.coalesce(auth_agg.c.successful, 0).label("successful")
-    # No -1.0 sentinel: nulls_last() keeps no-attempt countries last in BOTH
-    # directions. The old sentinel only worked for the DESC default - reversed,
-    # it would sort those countries FIRST instead of last.
-    rate_order = auth_agg.c.successful * 1.0 / func.nullif(auth_agg.c.attempts, 0)
+    # NULL for a country without attempts;
+    # nulls_last() keeps those last in BOTH directions
+    rate_order = successful * 1.0 / func.nullif(attempts, 0)
     resolved_order = order or "desc"  # all four keys default desc
     order_by = {
         "sessions": _direction(sessions, resolved_order),
@@ -136,23 +93,16 @@ def country_breakdown(
     }[sort]
 
     rows = db.execute(
-        select(
-            sess_agg.c.country_code,
-            sess_agg.c.country,
-            sessions,
-            distinct_ips,
-            attempts,
-            successful,
-        )
-        .select_from(sess_agg)
-        .outerjoin(auth_agg, auth_agg.c.country_code == sess_agg.c.country_code)
+        select(country_code, country, sessions, distinct_ips, attempts, successful)
+        .select_from(per_ip)
+        .outerjoin(GeoLocation, GeoLocation.ip == per_ip.c.src_ip)
+        .group_by(country_code, country)
         # sessions, then country_code, as stable tiebreakers for equal-rank rows.
-        .order_by(order_by, sessions.desc(), sess_agg.c.country_code)
-        .limit(top_n)
+        .order_by(order_by, sessions.desc(), country_code)
     ).all()
 
     countries: list[CountryRowDict] = []
-    for r in rows:
+    for r in rows[:top_n]:
         att = r.attempts
         countries.append(
             {
@@ -167,33 +117,14 @@ def country_breakdown(
         )
 
     # Header counters must span all countries, not just the top-N page.
-    header_ip = _sessions_per_ip()
-    header = db.execute(
-        select(
-            cast(func.sum(header_ip.c.cnt), BigInteger).label("total"),
-            cast(
-                func.coalesce(
-                    func.sum(header_ip.c.cnt).filter(
-                        GeoLocation.country_code.isnot(None)
-                    ),
-                    0,
-                ),
-                BigInteger,
-            ).label("resolved"),
-            func.count(func.distinct(GeoLocation.country_code)).label(
-                "total_countries"
-            ),
-        )
-        .select_from(header_ip)
-        .outerjoin(GeoLocation, GeoLocation.ip == header_ip.c.src_ip)
-    ).one()
-    geo_resolved_pct = (
-        round(header.resolved / header.total * 100, 2) if header.total else None
-    )
+    total = sum(r.sessions for r in rows)
+    resolved = [r for r in rows if r.country_code != UNKNOWN_COUNTRY]
     return {
         "countries": countries,
-        "total_countries": header.total_countries,
-        "geo_resolved_pct": geo_resolved_pct,
+        "total_countries": len({r.country_code for r in resolved}),
+        "geo_resolved_pct": (
+            round(sum(r.sessions for r in resolved) / total * 100, 2) if total else None
+        ),
     }
 
 
@@ -243,33 +174,32 @@ def country_asns(
 
 def country_detail(db: DbSession, a2: str) -> CountryDetailDict | None:
     """Intel-drawer bundle for one country; returns None if no sessions found."""
-    per_ip = _sessions_per_ip()
-    cc = GeoLocation.country_code
-    sess_row = db.execute(
+    # Per address through the src_ip index, so only this country's sessions are read.
+    per_ip = (
+        select(
+            func.count().label("cnt"),
+            func.sum(Session.n_auth_attempts).label("attempts"),
+            func.sum(Session.n_auth_success).label("successful"),
+        )
+        .where(Session.src_ip == GeoLocation.ip)
+        .correlate(GeoLocation)
+        .lateral("per_ip")
+    )
+    row = db.execute(
         select(
             func.mode().within_group(GeoLocation.country).label("name"),
             cast(func.sum(per_ip.c.cnt), BigInteger).label("sessions"),
             func.count().label("ips"),
+            cast(func.sum(per_ip.c.attempts), BigInteger).label("attempts"),
+            cast(func.sum(per_ip.c.successful), BigInteger).label("successful"),
         )
-        .select_from(per_ip)
-        .join(GeoLocation, GeoLocation.ip == per_ip.c.src_ip)
-        .where(cc == a2)
-    ).one()
-    if sess_row.sessions is None:
-        return None
-
-    auth_row = db.execute(
-        select(
-            func.count().label("attempts"),
-            func.count().filter(AuthAttempt.success.is_(True)).label("successful"),
-        )
-        .select_from(AuthAttempt)
-        .join(Session, Session.id == AuthAttempt.session_id)
-        .join(GeoLocation, GeoLocation.ip == Session.src_ip)
+        .select_from(GeoLocation)
+        .join(per_ip, true())
         .where(GeoLocation.country_code == a2)
+        .where(per_ip.c.cnt > 0)
     ).one()
-    attempts = auth_row.attempts
-    successful = auth_row.successful
+    if row.sessions is None:
+        return None
 
     # Drawer shows only the last 14 days of the trailing 30-day activity window.
     daily = activity(db, "day", country=a2)[-14:]
@@ -277,11 +207,13 @@ def country_detail(db: DbSession, a2: str) -> CountryDetailDict | None:
 
     return {
         "a2": a2,
-        "name": sess_row.name or UNKNOWN_COUNTRY_NAME,
-        "sessions": sess_row.sessions,
-        "ips": sess_row.ips,
-        "attempts": attempts,
-        "success_rate": round(successful / attempts * 100, 2) if attempts else None,
+        "name": row.name or UNKNOWN_COUNTRY_NAME,
+        "sessions": row.sessions,
+        "ips": row.ips,
+        "attempts": row.attempts,
+        "success_rate": (
+            round(row.successful / row.attempts * 100, 2) if row.attempts else None
+        ),
         "top_asns": country_asns(db, country=a2, top_n=DRAWER_TOP_N),
         "top_credentials": top_credentials(db, country=a2, top_n=DRAWER_TOP_N),
         "daily": [{"date": b["bucket"][:10], "sessions": b["count"]} for b in daily],

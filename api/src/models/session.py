@@ -46,7 +46,13 @@ class Session(Base):
     n_commands: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     n_downloads: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     n_tcpip: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
     auth_success: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    n_auth_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    n_auth_success: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    # copy of ssh_clients.client_version: the layout pass hashes it for every session
+    client_version: Mapped[str | None] = mapped_column(String(256), nullable=True)
     interest: Mapped[int] = mapped_column(
         Integer,
         Computed(

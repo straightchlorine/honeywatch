@@ -4,13 +4,20 @@ from __future__ import annotations
 
 from typing import Any, overload
 
-from sqlalchemy import BigInteger, case, cast, func, nulls_last, select, tuple_
+from sqlalchemy import BigInteger, any_, case, cast, func, nulls_last, select, tuple_
+from sqlalchemy.dialects.postgresql import ARRAY, INET
 from sqlalchemy.orm import Session as DbSession
 
 from src.models.auth_attempt import AuthAttempt
+from src.models.geo_location import GeoLocation
 from src.models.session import Session
 from src.services.redact import redact_ips
-from src.services.stats.common import DEFAULT_TOP_N, require_one_of, scope_to_country
+from src.services.stats.common import (
+    DEFAULT_TOP_N,
+    UNKNOWN_COUNTRY,
+    require_one_of,
+    scope_to_country,
+)
 from src.services.types import (
     AuthOutcomesDict,
     CharsetClassDict,
@@ -105,7 +112,18 @@ def top_credentials(
     stmt = select(*selected).select_from(AuthAttempt)
     if metric == "ip_fanout" or country is not None:
         stmt = stmt.join(Session, Session.id == AuthAttempt.session_id)
-    stmt = scope_to_country(stmt, country)
+    if country is None or country == UNKNOWN_COUNTRY:
+        stmt = scope_to_country(stmt, country)
+    else:
+        # Addresses as values, not a join:
+        # planner then knows how many sessions to expect. A few addresses can
+        # hold a quarter of the table, and it picked a row-by-row lookup for them.
+        ips = db.scalars(
+            select(GeoLocation.ip).where(GeoLocation.country_code == country)
+        )
+        stmt = stmt.where(
+            Session.src_ip == any_(cast([str(ip) for ip in ips], ARRAY(INET)))
+        )
     if outcome == "success":
         stmt = stmt.where(AuthAttempt.success.is_(True))
     elif outcome == "failed":

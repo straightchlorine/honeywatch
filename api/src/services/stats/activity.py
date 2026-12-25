@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import BigInteger, cast, func, select
 from sqlalchemy.orm import Session as DbSession
 
 from src.models.auth_attempt import AuthAttempt
@@ -25,6 +25,8 @@ _BUCKET_WINDOWS = {
     "day": timedelta(days=30),
     "month": timedelta(days=365),
 }
+
+_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 
 def totals(db: DbSession) -> TotalsDict:
@@ -120,14 +122,23 @@ def heatmap(db: DbSession, country: str | None = None) -> list[HeatmapPointDict]
     Weekday follows Postgres dow: 0=Sunday ... 6=Saturday. Cells with no
     sessions are absent from the result.
     """
-    hour_col = func.extract("hour", Session.started_at)
-    dow_col = func.extract("dow", Session.started_at)
-    stmt = select(
-        hour_col.label("hour"),
-        dow_col.label("weekday"),
-        func.count().label("count"),
-    ).select_from(Session)
-    stmt = scope_to_country(stmt, country)
-    stmt = stmt.group_by(hour_col, dow_col).order_by(dow_col, hour_col)
+    # Count per hour first: extract() then runs once per hour, not per session.
+    bucket = func.date_bin(timedelta(hours=1), Session.started_at, _EPOCH)
+    per_hour = scope_to_country(
+        select(bucket.label("bucket"), func.count().label("n")).select_from(Session),
+        country,
+    )
+    hours = per_hour.group_by(bucket).subquery()
+    hour_col = func.extract("hour", hours.c.bucket)
+    dow_col = func.extract("dow", hours.c.bucket)
+    stmt = (
+        select(
+            hour_col.label("hour"),
+            dow_col.label("weekday"),
+            cast(func.sum(hours.c.n), BigInteger).label("count"),
+        )
+        .group_by(hour_col, dow_col)
+        .order_by(dow_col, hour_col)
+    )
     rows = db.execute(stmt).all()
     return [{"hour": int(r[0]), "weekday": int(r[1]), "count": r[2]} for r in rows]

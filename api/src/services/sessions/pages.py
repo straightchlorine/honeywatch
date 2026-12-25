@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, sessionmaker
 
-from src.models.auth_attempt import AuthAttempt
-from src.models.command import Command
 from src.models.geo_location import GeoLocation
 from src.models.session import Session
-from src.models.ssh_client import SshClient
 from src.services.serializers import session_detail, session_summary
-from src.services.sessions.cache import cached_layout
+from src.services.sessions.cache import cached_layout, rebuild_layout
 from src.services.sessions.checkpoints import checkpoint_seek
 from src.services.sessions.filters import (
     SORT_DEFAULT_DIRECTION,
@@ -35,55 +34,47 @@ from src.services.types import (
     SessionSummaryDict,
 )
 
+# Layout pass often takes seconds on hosts with with cpu;
+# rebuilding every unfiltered sort this much a visitor gets a cached one,
+# at most this old.
+_WARM_EVERY_S = 300.0
+_WARM_PAUSE_S = 1.0
+
+
+def warm_layouts(factory: sessionmaker[DbSession]) -> None:
+    """Build the unfiltered layout of every sort once."""
+    for sort, order in SORT_DEFAULT_DIRECTION.items():
+        rebuild_layout(
+            (None, None, None, None, None, sort, order),
+            lambda d, s=sort, o=order: build_layout(d, [], s, o),
+            factory,
+            wait=60,
+        )
+        # not a queue: without a pause the next pass takes it before a waiting
+        # request wakes up, and that request gives up and shows no folds.
+        time.sleep(_WARM_PAUSE_S)
+
+
+def start_layout_warmer(factory: sessionmaker[DbSession]) -> None:
+    """Keep the layouts built from a daemon thread, one per process."""
+
+    def loop() -> None:
+        while True:
+            warm_layouts(factory)
+            time.sleep(_WARM_EVERY_S)
+
+    threading.Thread(target=loop, daemon=True, name="layout-warmer").start()
+
 
 def _summaries(db: DbSession, ids: Any, order: list[Any]) -> list[SessionSummaryDict]:
     """Summaries for the sessions in the `ids` subquery (column `sid`)."""
-    command_count = (
-        select(func.count())
-        .select_from(Command)
-        .where(Command.session_id == Session.id)
-        .correlate(Session)
-        .scalar_subquery()
-    )
-    auth_attempt_count = (
-        select(func.count())
-        .select_from(AuthAttempt)
-        .where(AuthAttempt.session_id == Session.id)
-        .correlate(Session)
-        .scalar_subquery()
-    )
-    login_success = (
-        select(func.coalesce(func.bool_or(AuthAttempt.success), False))
-        .select_from(AuthAttempt)
-        .where(AuthAttempt.session_id == Session.id)
-        .correlate(Session)
-        .scalar_subquery()
-    )
     stmt = (
-        select(
-            Session,
-            GeoLocation,
-            SshClient.client_version,
-            command_count.label("command_count"),
-            auth_attempt_count.label("auth_attempt_count"),
-            login_success.label("login_success"),
-        )
+        select(Session, GeoLocation)
         .join(ids, ids.c.sid == Session.id)
         .outerjoin(GeoLocation, GeoLocation.ip == Session.src_ip)
-        .outerjoin(SshClient, SshClient.session_id == Session.id)
         .order_by(*order)
     )
-    return [
-        session_summary(
-            s,
-            g,
-            command_count=cc,
-            auth_attempt_count=ac,
-            login_success=ls,
-            client_version=cv,
-        )
-        for s, g, cv, cc, ac, ls in db.execute(stmt).all()
-    ]
+    return [session_summary(s, g) for s, g in db.execute(stmt).all()]
 
 
 def get_sessions_paginated(
@@ -220,8 +211,6 @@ def get_sessions_folded(
             after, local_lo = seek
             page_ids = stmt.where(after).offset(local_lo).limit(hi - lo).subquery()
 
-        # tried to log in flag story()
-        authed = exists().where(AuthAttempt.session_id == Session.id)
         # sort-key columns on the subquery - for the ORDER BY
         order_cols = [page_ids.c[f"o{i}"] for i in range(len(keys))]
 
@@ -230,7 +219,7 @@ def get_sessions_folded(
                 page_ids.c.sid,
                 # recompute each row's story with current layout's as_of
                 # (same instant as layout did)
-                story(authed, layout.as_of).label("story"),
+                story(layout.as_of).label("story"),
                 GeoLocation.country_code,
                 GeoLocation.country,
                 Session.started_at,
@@ -238,7 +227,6 @@ def get_sessions_folded(
             )
             .join(Session, Session.id == page_ids.c.sid)
             .outerjoin(GeoLocation, GeoLocation.ip == Session.src_ip)
-            .outerjoin(SshClient, SshClient.session_id == Session.id)
             # ensuring joins preserve order
             .order_by(*order_clauses(order_cols, keys))
         ).all()
