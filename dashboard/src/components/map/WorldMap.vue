@@ -809,6 +809,7 @@
   .disputed path {
     fill: none;
     vector-effect: non-scaling-stroke;
+    stroke-linecap: round;
   }
   /* The casing carries the SAME dash pattern as the line above it, so each dot
      gets a small dark halo instead of the whole boundary getting a continuous
