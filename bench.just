@@ -51,6 +51,10 @@ measure repo *args:
     export PYTHONPATH="$target/api"
     uv run --project "$target/api" python "$root/bench/measure.py" --repo "$target" "$@"
 
+# Stress a worktree's API with k6 while sessions are written: `just bench stress ../honeywatch-wt/0.8.5`.
+stress *args:
+    ./bench/stress.sh "$@"
+
 # Show results.csv as a table: `just bench report --rank wall`, `--scenario route`, `--md --append`.
 report *args:
     python3 ./bench/summarize.py "$@"
