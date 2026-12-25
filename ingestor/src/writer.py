@@ -256,6 +256,7 @@ _RECOUNT_RECENT = """
         GROUP BY r.id
     ) x
     WHERE x.id = s.id
+      AND s.started_at > now() - interval '7 days'
       AND (s.n_auth_attempts, s.n_auth_success, s.client_version)
           IS DISTINCT FROM (x.n, x.ok, x.version)
 """

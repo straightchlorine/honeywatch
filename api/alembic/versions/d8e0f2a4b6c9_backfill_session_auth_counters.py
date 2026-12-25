@@ -27,6 +27,21 @@ depends_on: Union[str, Sequence[str], None] = None
 
 _SLICES = 10
 
+# Looks the child rows up per session, so a slice reads its own part of the tables.
+# Joining sessions to itself instead makes Postgres walk the whole table per slice.
+BACKFILL_SLICE = """
+    UPDATE sessions s
+    SET (n_auth_attempts, n_auth_success) = (
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE a.success)
+            FROM auth_attempts a WHERE a.session_id = s.id
+        ),
+        client_version = (
+            SELECT c.client_version FROM ssh_clients c WHERE c.session_id = s.id
+        )
+    WHERE s.started_at >= CAST(:start AS timestamptz)
+      AND s.started_at < CAST(:end AS timestamptz)
+"""
+
 
 def upgrade() -> None:
     with op.get_context().autocommit_block():
@@ -38,27 +53,9 @@ def upgrade() -> None:
             ),
             {"at": [i / _SLICES for i in range(1, _SLICES)]},
         ).scalar()
+
         for start, end in pairwise(["-infinity", *(edges or []), "infinity"]):
-            conn.execute(
-                text("""
-                    UPDATE sessions s
-                    SET n_auth_attempts = x.n, n_auth_success = x.ok,
-                        client_version = x.version
-                    FROM (
-                        SELECT r.id, COUNT(a.session_id) AS n,
-                               COUNT(*) FILTER (WHERE a.success) AS ok,
-                               MAX(c.client_version) AS version
-                        FROM sessions r
-                        LEFT JOIN auth_attempts a ON a.session_id = r.id
-                        LEFT JOIN ssh_clients c ON c.session_id = r.id
-                        WHERE r.started_at >= CAST(:start AS timestamptz)
-                          AND r.started_at < CAST(:end AS timestamptz)
-                        GROUP BY r.id
-                    ) x
-                    WHERE x.id = s.id
-                """),
-                {"start": start, "end": end},
-            )
+            conn.execute(text(BACKFILL_SLICE), {"start": start, "end": end})
             op.execute("VACUUM sessions")
 
         # The slices leave the indexes at twice their size, which slows every pass over
@@ -79,6 +76,7 @@ def upgrade() -> None:
                 started_at DESC
             )
         """)
+
         op.execute("VACUUM ANALYZE sessions")
 
 
