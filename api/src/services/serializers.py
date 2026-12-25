@@ -40,33 +40,21 @@ def _base(s: Session, geo: GeoLocation | None) -> SessionBaseDict:
     }
 
 
-def session_summary(
-    s: Session,
-    geo: GeoLocation | None,
-    *,
-    command_count: int,
-    auth_attempt_count: int,
-    login_success: bool,
-    client_version: str | None,
-) -> SessionSummaryDict:
-    """Build a list-row summary.
-
-    SQL-aggregated counters passed to avoid ORM N+1 loads. Other counters
-    come from Session row (ingestor-maintained, never recalculated).
-    """
+def session_summary(s: Session, geo: GeoLocation | None) -> SessionSummaryDict:
+    """Build a list-row summary from the counters the ingestor keeps on the session."""
     return {
         **_base(s, geo),
-        "auth_attempt_count": auth_attempt_count,
-        "command_count": command_count,
-        "has_successful_login": login_success,
-        "category": classify_category(command_count, login_success, auth_attempt_count),
+        "auth_attempt_count": s.n_auth_attempts,
+        "command_count": s.n_commands,
+        "has_successful_login": s.auth_success,
+        "category": classify_category(s.n_commands, s.auth_success, s.n_auth_attempts),
         "n_commands": s.n_commands,
         "n_downloads": s.n_downloads,
         "n_tcpip": s.n_tcpip,
         "auth_success": s.auth_success,
         "interest": s.interest,
         "asn_org": geo.as_org if geo else None,
-        "client_version": redact_ips(client_version, numeric_hosts=False),
+        "client_version": redact_ips(s.client_version, numeric_hosts=False),
     }
 
 

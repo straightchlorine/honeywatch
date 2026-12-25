@@ -226,10 +226,39 @@ _INCR_N_DOWNLOADS = (
     "UPDATE sessions SET n_downloads = n_downloads + 1 WHERE id = %(session_id)s"
 )
 _INCR_N_TCPIP = "UPDATE sessions SET n_tcpip = n_tcpip + 1 WHERE id = %(session_id)s"
-_SET_AUTH_SUCCESS = (
-    "UPDATE sessions SET auth_success = true "
-    "WHERE id = %(session_id)s AND NOT auth_success"
+_INCR_N_AUTH_FAILED = (
+    "UPDATE sessions SET n_auth_attempts = n_auth_attempts + 1 "
+    "WHERE id = %(session_id)s"
 )
+_INCR_N_AUTH_SUCCESS = (
+    "UPDATE sessions SET n_auth_attempts = n_auth_attempts + 1, "
+    "n_auth_success = n_auth_success + 1, auth_success = true "
+    "WHERE id = %(session_id)s"
+)
+_COPY_CLIENT_VERSION = (
+    "UPDATE sessions s SET client_version = c.client_version "
+    "FROM ssh_clients c WHERE s.id = %(session_id)s AND c.session_id = s.id"
+)
+
+# Sessions written by a release that did not keep these columns: the one still running
+# while the migration that added them ran, or one that was rolled back to.
+_RECOUNT_RECENT = """
+    UPDATE sessions s
+    SET n_auth_attempts = x.n, n_auth_success = x.ok, client_version = x.version
+    FROM (
+        SELECT r.id, COUNT(a.session_id) AS n,
+               COUNT(*) FILTER (WHERE a.success) AS ok,
+               MAX(c.client_version) AS version
+        FROM sessions r
+        LEFT JOIN auth_attempts a ON a.session_id = r.id
+        LEFT JOIN ssh_clients c ON c.session_id = r.id
+        WHERE r.started_at > now() - interval '7 days'
+        GROUP BY r.id
+    ) x
+    WHERE x.id = s.id
+      AND (s.n_auth_attempts, s.n_auth_success, s.client_version)
+          IS DISTINCT FROM (x.n, x.ok, x.version)
+"""
 
 
 class EventWriter:
@@ -304,6 +333,15 @@ class EventWriter:
                 # eventid itself goes to the log for humans debugging.
                 metrics.events_dropped_total.labels(reason="unhandled_eventid").inc()
                 logger.debug("dropping unhandled eventid=%s", event.eventid)
+
+    def recount_recent(self) -> None:
+        """Repair the login counters of the last week. Run before consuming events."""
+        try:
+            with self.pool.connection() as conn:
+                cur = conn.execute(_RECOUNT_RECENT)
+            logger.info("recounted %d recent sessions", cur.rowcount)
+        except psycopg.Error:
+            logger.warning("recount of recent sessions failed", exc_info=True)
 
     def _write_session_connect(self, event: SessionConnect) -> None:
         # Suppress cowrie's docker-compose healthcheck dials.
@@ -455,7 +493,7 @@ class EventWriter:
                 "success": success,
                 "timestamp": event.timestamp,
             },
-            counter_sql=_SET_AUTH_SUCCESS if success else None,
+            counter_sql=_INCR_N_AUTH_SUCCESS if success else _INCR_N_AUTH_FAILED,
             attack_type="login_success" if success else "login_failed",
         )
 
@@ -535,6 +573,7 @@ class EventWriter:
                 "session_id": truncate(event.session_id, _LEN_SESSION_ID),
                 "client_version": truncate(event.version, _LEN_CLIENT_VERSION),
             },
+            counter_sql=_COPY_CLIENT_VERSION,
         )
 
     def _write_client_kex(self, event: ClientKex) -> None:

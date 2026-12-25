@@ -312,6 +312,47 @@ def test_login_success_sets_auth_success_flag(
     assert auth_success_after_success is True
     assert interest_after_success == 3  # 3 for auth_success, once set never re-added
 
+    attempts = db_connection.execute(
+        "SELECT n_auth_attempts, n_auth_success FROM sessions WHERE id = 'sess-001'"
+    ).fetchone()
+    assert attempts == (2, 1)
+
+
+def test_recount_repairs_sessions_written_by_an_older_release(
+    writer: EventWriter, db_connection: DbConn
+) -> None:
+    """The release being replaced writes logins without touching the new counters."""
+    writer.write_event(_connect_event())
+    db_connection.execute(
+        "UPDATE sessions SET started_at = now() - interval '1 hour';"
+        "INSERT INTO auth_attempts (session_id, username, password, success, timestamp)"
+        " VALUES ('sess-001', 'a', 'b', false, now()),"
+        " ('sess-001', 'a', 'c', true, now() + interval '1 second');"
+        "INSERT INTO ssh_clients (session_id, client_version)"
+        " VALUES ('sess-001', 'SSH-2.0-Go')"
+    )
+    db_connection.commit()
+
+    writer.recount_recent()
+
+    row = db_connection.execute(
+        "SELECT n_auth_attempts, n_auth_success, client_version FROM sessions"
+    ).fetchone()
+    assert row == (2, 1, "SSH-2.0-Go")
+
+
+def test_client_version_is_copied_to_the_session(
+    writer: EventWriter, db_connection: DbConn
+) -> None:
+    writer.write_event(_connect_event())
+    writer.write_event(
+        ClientVersion(session_id="sess-001", version="SSH-2.0-Go", timestamp=_TS)
+    )
+    row = db_connection.execute(
+        "SELECT client_version FROM sessions WHERE id = 'sess-001'"
+    ).fetchone()
+    assert row == ("SSH-2.0-Go",)
+
 
 def test_write_session_closed(
     writer: EventWriter,

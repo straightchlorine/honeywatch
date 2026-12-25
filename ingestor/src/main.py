@@ -230,6 +230,8 @@ def main() -> None:
             )
             producer_thread.start()
 
+            # ensures events arriving meanwhile wait in the queue
+            event_writer.recount_recent()
             _consumer(line_queue, writer, config, stop_event)
             stop_event.set()
             producer_thread.join(timeout=2.0)

@@ -96,13 +96,13 @@ It handles eleven Cowrie event ids:
 | Event id | What it writes |
 | --- | --- |
 | `cowrie.session.connect` | A `sessions` row, plus a `geo_locations` upsert |
-| `cowrie.login.success` | An `auth_attempts` row, sets `sessions.auth_success` |
-| `cowrie.login.failed` | An `auth_attempts` row |
+| `cowrie.login.success` | An `auth_attempts` row, sets `sessions.auth_success`, increments `n_auth_attempts` and `n_auth_success` |
+| `cowrie.login.failed` | An `auth_attempts` row, increments `sessions.n_auth_attempts` |
 | `cowrie.command.input` | A `commands` row, increments `sessions.n_commands` |
 | `cowrie.session.file_download` | A `downloads` row, increments `sessions.n_downloads` |
 | `cowrie.session.file_download.failed` | A `downloads` row with a null `sha256`, kept for the URL |
 | `cowrie.session.closed` | Sets `sessions.ended_at` |
-| `cowrie.client.version`, `cowrie.client.kex` | Upsert the `ssh_clients` row |
+| `cowrie.client.version`, `cowrie.client.kex` | Upsert the `ssh_clients` row; the version is copied to `sessions.client_version` |
 | `cowrie.client.fingerprint` | A `client_fingerprints` row |
 | `cowrie.direct-tcpip.request` | A `direct_tcpip_requests` row, increments `sessions.n_tcpip` |
 
@@ -150,6 +150,8 @@ graph LR
 | `started_at`, `ended_at` | `TIMESTAMPTZ` | `ended_at` is null until `session.closed` |
 | `n_commands`, `n_downloads`, `n_tcpip` | `INTEGER` | Bumped by the ingestor |
 | `auth_success` | `BOOLEAN` | |
+| `n_auth_attempts`, `n_auth_success` | `INTEGER` | Bumped by the ingestor |
+| `client_version` | `VARCHAR(256)` | Copy of `ssh_clients.client_version` |
 | `interest` | `INTEGER` | Generated: `2*n_commands + 5*n_downloads + 2*n_tcpip + 3*auth_success` |
 
 `interest` is computed by Postgres so the Sessions page can sort by "how much
@@ -188,8 +190,8 @@ Nothing prunes old data. Rows accumulate until you delete them; deleting a
 
 ## API
 
-A Flask application built with `flask-smorest`, served by gunicorn with 2
-workers and 4 threads. The OpenAPI 3.1 spec, Swagger UI and ReDoc are
+A Flask application built with `flask-smorest`, served by gunicorn with one
+worker and 8 threads. The OpenAPI 3.1 spec, Swagger UI and ReDoc are
 generated from the route definitions and served from the same process.
 
 | | |

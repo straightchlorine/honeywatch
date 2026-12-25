@@ -153,7 +153,9 @@ def make_counter_session(
     n_commands: int = 0,
     n_downloads: int = 0,
     n_tcpip: int = 0,
+    n_auth_attempts: int = 0,
     auth_success: bool = False,
+    client_version: str | None = None,
     started_at: datetime | None = None,
     ended_at: datetime | None = None,
     country_code: str | None = None,
@@ -172,7 +174,9 @@ def make_counter_session(
         n_commands=n_commands,
         n_downloads=n_downloads,
         n_tcpip=n_tcpip,
+        n_auth_attempts=n_auth_attempts,
         auth_success=auth_success,
+        client_version=client_version,
     )
     db_session.add(session)
     db_session.flush()
@@ -195,6 +199,10 @@ def seed_data(db_session: Session) -> dict[str, Any]:
         protocol="ssh",
         started_at=now,
         sensor="sensor-1",
+        # what the ingestor would have counted for the child rows below
+        n_auth_attempts=2,
+        n_commands=1,
+        n_downloads=1,
     )
     session2 = HoneypotSession(
         id="sess-002",
@@ -204,6 +212,9 @@ def seed_data(db_session: Session) -> dict[str, Any]:
         protocol="ssh",
         started_at=now,
         sensor="sensor-1",
+        n_auth_attempts=1,
+        n_auth_success=1,
+        auth_success=True,
     )
     db_session.add_all([session1, session2])
     db_session.flush()
@@ -331,6 +342,7 @@ def ip_fanout_seed(db_session: Session) -> dict[str, Any]:
     sessions = [
         HoneypotSession(
             id="fanout-001",
+            n_auth_attempts=1,
             src_ip="198.51.100.10",
             src_port=50001,
             dst_port=22,
@@ -340,6 +352,7 @@ def ip_fanout_seed(db_session: Session) -> dict[str, Any]:
         ),
         HoneypotSession(
             id="fanout-002",
+            n_auth_attempts=1,
             src_ip="198.51.100.20",
             src_port=50002,
             dst_port=22,
@@ -349,6 +362,7 @@ def ip_fanout_seed(db_session: Session) -> dict[str, Any]:
         ),
         HoneypotSession(
             id="fanout-003",
+            n_auth_attempts=1,
             src_ip="198.51.100.30",
             src_port=50003,
             dst_port=22,
@@ -395,6 +409,7 @@ def failed_and_probe_seed(db_session: Session) -> None:
     db_session.add(
         HoneypotSession(
             id="failsess001",
+            n_auth_attempts=1,
             src_ip="203.0.113.9",
             src_port=1,
             dst_port=22,

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 from urllib.parse import urlencode
 
@@ -14,9 +16,7 @@ import pytest
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from src.models.auth_attempt import AuthAttempt
 from src.models.geo_location import GeoLocation
-from src.models.ssh_client import SshClient
 from src.services.sessions import cache, checkpoints, layout, pages
 from tests.conftest import make_counter_session
 
@@ -188,17 +188,8 @@ def test_runs_follow_the_requested_order(client: Any, db_session: Session) -> No
             src_ip=f"192.0.2.{1 if probe else 2}",
             started_at=T0 - timedelta(minutes=i),
             ended_at=T0 - timedelta(minutes=i) + timedelta(seconds=30),
+            n_auth_attempts=0 if probe else 1,
         )
-        if not probe:
-            db_session.add(
-                AuthAttempt(
-                    session_id=f"mix{i}",
-                    username="root",
-                    password="x",
-                    success=False,
-                    timestamp=T0 - timedelta(minutes=i),
-                )
-            )
     db_session.merge(
         GeoLocation(ip="192.0.2.1", country_code="AR", country="Argentina")
     )
@@ -217,10 +208,14 @@ def test_a_differing_client_banner_breaks_a_run(
     client: Any, db_session: Session
 ) -> None:
     for i in range(4):
-        make_counter_session(db_session, f"cv{i}", started_at=T0 - timedelta(minutes=i))
-        version = "SSH-2.0-Go" if i != 2 else "SSH-2.0-libssh"
-        db_session.add(SshClient(session_id=f"cv{i}", client_version=version))
-    db_session.flush()
+        started = T0 - timedelta(minutes=i)
+        make_counter_session(
+            db_session,
+            f"cv{i}",
+            started_at=started,
+            ended_at=started + timedelta(seconds=1),
+            client_version="SSH-2.0-Go" if i != 2 else "SSH-2.0-libssh",
+        )
     items = client.get("/api/v1/sessions/?fold=true&sort=recent").get_json()["items"]
     assert [i["run"] for i in items] == [None] * 4
 
@@ -310,12 +305,11 @@ def test_snapshot_leaves_out_sessions_started_after_as_of(
 def test_folded_rows_keep_banner_redaction(client: Any, db_session: Session) -> None:
     for i in range(3):
         make_counter_session(
-            db_session, f"ban{i}", started_at=T0 - timedelta(minutes=i)
+            db_session,
+            f"ban{i}",
+            started_at=T0 - timedelta(minutes=i),
+            client_version="SSH-2.0-x 203.0.113.5",
         )
-        db_session.add(
-            SshClient(session_id=f"ban{i}", client_version="SSH-2.0-x 203.0.113.5")
-        )
-    db_session.flush()
     body = client.get("/api/v1/sessions/?fold=true&sort=recent").get_json()
     params = urlencode({"as_of": body["as_of"], "offset": 1, "count": 2})
     run = client.get(f"/api/v1/sessions/run?sort=recent&{params}").get_json()
@@ -610,3 +604,48 @@ def test_a_busy_build_slot_yields_no_layout() -> None:
         assert cache._build_in_slot(MagicMock(), lambda _d: _layout(), 0) is None
     finally:
         cache._build_slot.release()
+
+
+@pytest.mark.usefixtures("pattern_seed")
+def test_warmed_layouts_serve_the_first_request(
+    client: Any, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The warmer's cache keys must match the request's, or it warms nothing."""
+
+    @contextmanager
+    def same_session() -> Iterator[Session]:
+        yield db_session
+
+    monkeypatch.setattr(pages, "_WARM_PAUSE_S", 0)
+    pages.warm_layouts(cast(Any, same_session))
+
+    def no_build(*_args: Any) -> None:
+        raise AssertionError("the request built a layout")
+
+    monkeypatch.setattr(pages, "build_layout", no_build)
+    for sort in pages.SORT_DEFAULT_DIRECTION:
+        assert client.get(f"/api/v1/sessions/?fold=true&sort={sort}").status_code == 200
+
+
+def test_a_waiting_request_builds_before_the_warmer_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filtered view opened during a warm-up waits for one pass, not for all five."""
+    order: list[str] = []
+    started = threading.Event()
+
+    def build(name: str) -> Any:
+        order.append(name)
+        started.set()
+        time.sleep(0.05)
+        return MagicMock(built_at=time.monotonic())
+
+    monkeypatch.setattr(pages, "_WARM_PAUSE_S", 0.02)
+    monkeypatch.setattr(pages, "build_layout", lambda _db, _c, sort, _o: build(sort))
+    warmer = threading.Thread(target=pages.warm_layouts, args=(MagicMock(),))
+    warmer.start()
+    started.wait(1)
+    cache.cached_layout(MagicMock(), ("filtered",), lambda _db: build("request"))
+    warmer.join(5)
+    assert order[1] == "request"
+    assert len(order) == 6

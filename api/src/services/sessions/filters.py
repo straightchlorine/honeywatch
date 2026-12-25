@@ -7,19 +7,18 @@ from typing import Any
 
 from sqlalchemy import Select, and_, asc, desc, exists, func, nulls_last, select
 
-from src.models.auth_attempt import AuthAttempt
-from src.models.command import Command
 from src.models.download import Download
 from src.models.geo_location import GeoLocation
 from src.models.session import Session
 
 # default direction per sort key; order= overrides this
 SORT_DEFAULT_DIRECTION: dict[str, str] = {
-    "country": "asc",
-    "active": "desc",
+    # interest first: it is the page's default, and warm_layouts builds in this order
     "interest": "desc",
-    "duration": "desc",
     "recent": "desc",
+    "duration": "desc",
+    "active": "desc",
+    "country": "asc",
 }
 
 
@@ -68,21 +67,6 @@ def filter_conditions(
 ) -> list[Any]:
     """Build list of conditions that can be given to constraint a query."""
 
-    # did this session attempt to log in?
-    # implies at least one row in auth_attempts
-    auth_exists = exists().where(AuthAttempt.session_id == Session.id)
-
-    # did this session log in successfuly?
-    # implies at least one row in auth_attempts table with success set to true
-    success_exists = exists().where(
-        and_(AuthAttempt.session_id == Session.id, AuthAttempt.success.is_(True))
-    )
-
-    # did this session log in successfuly and executed commands?
-    # implies at least one row for this session in commands
-    # (that also follows that it has a row in auth_attempts with success=true)
-    commands_exists = exists().where(Command.session_id == Session.id)
-
     # TODO: type it - it's BinaryExpression/BooleanClauseList
     # so the type would be ColumnElement[bool], but do it everywhere in one pass
     conditions: list[Any] = []
@@ -98,13 +82,17 @@ def filter_conditions(
 
     # priority: commands > login > failed > probe (must match classify_category)
     if category == "active":
-        conditions.append(commands_exists)
+        conditions.append(Session.n_commands > 0)
     elif category == "login":
-        conditions.append(and_(~commands_exists, success_exists))
+        conditions += [Session.n_commands == 0, Session.auth_success.is_(True)]
     elif category == "failed":
-        conditions.append(and_(~commands_exists, ~success_exists, auth_exists))
+        conditions += [
+            Session.n_commands == 0,
+            Session.auth_success.is_(False),
+            Session.n_auth_attempts > 0,
+        ]
     elif category == "probe":
-        conditions.append(and_(~commands_exists, ~auth_exists))
+        conditions += [Session.n_commands == 0, Session.n_auth_attempts == 0]
 
     conditions.extend(_has_conditions(has))
 
@@ -151,25 +139,7 @@ def ordered_ids(sort: str, order: str | None) -> tuple[Select[Any], list[SortKey
         # DESC defaults to NULLS FIRST, would put unresolved-country rows on top
         keys = [(GeoLocation.country, direction, True), *tail]
     elif sort == "active":
-        # table such that
-        # session_id | n
-        # where n is the number of command given session executed
-        cmd_agg = (
-            select(Command.session_id, func.count().label("n"))
-            .group_by(Command.session_id)
-            .subquery()
-        )
-
-        # putting the table above as another outer join, matching on already
-        # present `sid` on the left
-        stmt = stmt.outerjoin(cmd_agg, cmd_agg.c.session_id == Session.id)
-        # ^ this query looks someting like this:
-        # sid | count(commands) | started_at | session_id
-        # last two are the tiebreakers
-
-        # ensuring that column output of the cmd_agg, concretely the count of
-        # commands labeled as n is numerical; eliminates nulls
-        keys = [(func.coalesce(cmd_agg.c.n, 0), direction, False), *tail]
+        keys = [(Session.n_commands, direction, False), *tail]
     elif sort == "interest":
         keys = [(Session.interest, direction, False), *tail]
     elif sort == "duration":

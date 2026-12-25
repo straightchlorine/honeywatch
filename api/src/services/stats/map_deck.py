@@ -5,9 +5,8 @@ from __future__ import annotations
 from sqlalchemy import BigInteger, Numeric, cast, func, select
 from sqlalchemy.orm import Session as DbSession
 
-from src.models.auth_attempt import AuthAttempt
 from src.models.geo_location import GeoLocation
-from src.models.session import Session
+from src.services.stats.common import sessions_per_ip
 from src.services.types import MapCityDict, MapCountryDict, MapDataDict
 
 # Per-country cap on the Overview map's city markers, applied via a window
@@ -21,15 +20,6 @@ MAP_CITY_TOP_N_PER_COUNTRY = 5
 MAP_CITY_MIN_SESSIONS = 50
 
 
-def _sessions_per_ip():
-    """Subquery collapsing sessions to one (src_ip, count) row per source IP."""
-    return (
-        select(Session.src_ip, func.count().label("cnt"))
-        .group_by(Session.src_ip)
-        .subquery()
-    )
-
-
 def map_countries(db: DbSession) -> list[MapCountryDict]:
     """Every resolved country with a choropleth-ready metric row.
 
@@ -37,56 +27,32 @@ def map_countries(db: DbSession) -> list[MapCountryDict]:
     nowhere to draw them; the Unknown bucket lives on the Origins ranked list
     instead.
     """
-    per_ip = _sessions_per_ip()
+    per_ip = sessions_per_ip()
     cc = GeoLocation.country_code
-    sess_agg = (
+    sessions = cast(func.sum(per_ip.c.cnt), BigInteger).label("sessions")
+    rows = db.execute(
         select(
             cc.label("a2"),
-            cast(func.sum(per_ip.c.cnt), BigInteger).label("sessions"),
+            sessions,
             func.count().label("ips"),
+            cast(func.sum(per_ip.c.attempts), BigInteger).label("attempts"),
+            cast(func.sum(per_ip.c.successful), BigInteger).label("successful"),
         )
         .select_from(per_ip)
         .join(GeoLocation, GeoLocation.ip == per_ip.c.src_ip)
         .where(cc.isnot(None))
         .group_by(cc)
-        .subquery()
-    )
-    auth_agg = (
-        select(
-            GeoLocation.country_code.label("a2"),
-            func.count().label("attempts"),
-            func.count().filter(AuthAttempt.success.is_(True)).label("successful"),
-        )
-        .select_from(AuthAttempt)
-        .join(Session, Session.id == AuthAttempt.session_id)
-        .join(GeoLocation, GeoLocation.ip == Session.src_ip)
-        .where(GeoLocation.country_code.isnot(None))
-        .group_by(GeoLocation.country_code)
-        .subquery()
-    )
-    rows = db.execute(
-        select(
-            sess_agg.c.a2,
-            sess_agg.c.sessions,
-            sess_agg.c.ips,
-            auth_agg.c.attempts,
-            auth_agg.c.successful,
-        )
-        .select_from(sess_agg)
-        .outerjoin(auth_agg, auth_agg.c.a2 == sess_agg.c.a2)
-        .order_by(sess_agg.c.sessions.desc())
+        .order_by(sessions.desc(), cc)
     ).all()
     out: list[MapCountryDict] = []
     for r in rows:
-        attempts = r.attempts or 0
-        successful = r.successful or 0
         out.append(
             {
                 "a2": r.a2,
                 "sessions": r.sessions,
                 "ips": r.ips,
                 "success_rate": (
-                    round(successful / attempts * 100, 2) if attempts else None
+                    round(r.successful / r.attempts * 100, 2) if r.attempts else None
                 ),
             }
         )
@@ -115,7 +81,7 @@ def map_cities(
     that city), not an average (which could land the marker somewhere
     between two ISP-specific approximations, less accurate than either).
     """
-    per_ip = _sessions_per_ip()
+    per_ip = sessions_per_ip()
     lat_r = func.round(cast(GeoLocation.latitude, Numeric), 1).label("lat")
     lon_r = func.round(cast(GeoLocation.longitude, Numeric), 1).label("lon")
     city_mode = func.mode().within_group(GeoLocation.city).label("city")

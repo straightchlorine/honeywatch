@@ -12,16 +12,14 @@ from typing import Any
 from sqlalchemy import Select, case, func
 
 from src.models.session import Session
-from src.models.ssh_client import SshClient
 from src.services.sessions.filters import SortKey, order_clauses, ordered_ids
 
 # ingest lag moves a close in or out of a snapshot by about this much.
 _SETTLE = timedelta(minutes=1)
 
 
-def story(authed: Any, as_of: datetime) -> Any:
+def story(as_of: datetime) -> Any:
     """Per-session story hash out of: counters, outcome, client banner.
-    `authed` says whether it tried a login.
 
     Only settled sessions (ended at least _SETTLE before `as_of`) hash their story
     based on sessions' results. Otherwise hash is generated based on the Session.id,
@@ -40,8 +38,8 @@ def story(authed: Any, as_of: datetime) -> Any:
             Session.n_downloads,
             Session.n_tcpip,
             Session.auth_success,
-            authed,
-            SshClient.client_version,
+            Session.n_auth_attempts > 0,
+            Session.client_version,
         ),
         0,
     )

@@ -101,6 +101,11 @@ the previous release. Additive DDL only, no `DROP`, no incompatible type
 change. A rollback then leaves the schema ahead of the code without breaking
 it.
 
+A rolled-back ingestor may not keep every counter on `sessions`. The current one
+recounts logins and client versions for the last 7 days when it starts. After a
+longer rollback, run `alembic stamp c7d9e1f3a5b8` and `alembic upgrade head` from
+the new image to repeat the backfill, then restart the ingestor.
+
 If a migration must be undone, run the downgrade from the **new** image, which
 is the only one with both revisions on disk, then swap:
 

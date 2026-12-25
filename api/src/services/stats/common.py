@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Collection
 
-from sqlalchemy import ColumnElement, Select
+from sqlalchemy import ColumnElement, Select, func, select
 
 from src.models.geo_location import GeoLocation
 from src.models.session import Session
@@ -20,6 +20,22 @@ def require_one_of(value: str, valid: Collection[str], name: str) -> None:
 
 # Country code standing in for sessions whose source IP has no geo_locations row.
 UNKNOWN_COUNTRY = "??"
+
+
+def sessions_per_ip():
+    """Sessions and login attempts aggregated per source IP. Callers that use only
+    `cnt` still get an index-only scan: Postgres drops the unused sums.
+    """
+    return (
+        select(
+            Session.src_ip,
+            func.count().label("cnt"),
+            func.sum(Session.n_auth_attempts).label("attempts"),
+            func.sum(Session.n_auth_success).label("successful"),
+        )
+        .group_by(Session.src_ip)
+        .subquery()
+    )
 
 
 def country_match(country: str) -> ColumnElement[bool]:

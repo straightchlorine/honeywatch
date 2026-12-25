@@ -34,13 +34,15 @@ _LAYOUT_CACHE_SIZE = 64
 # One pas at a time per process:
 # each is a full ordered pass over the table.
 # Request that cannot get the slot in time gets the plain list.
-_LAYOUT_WAIT_S = 5.0
+# Longer than the slowest pass (5.5 s at 1.3M sessions), or a filtered view opened
+# while the warmer runs would lose its folds.
+_LAYOUT_WAIT_S = 10.0
 _build_slot = threading.BoundedSemaphore(1)
 
-# Default 4MB the pass spills. Sort writes about 50MB and both hash joins run 8 batches.
+# Default 4MB the pass spills: a sort without an index writes about 50MB.
 #
 # It was measured for 884k session copy and 128MB turned out to be enough to make
-# that sort an in-memory quicksort and the hashes single-batch.
+# that sort an in-memory quicksort.
 # Two concurrent builds peak at about 570MB of memory against containers 1GB cap.
 # Page query is still left at default - raising the work_mem flipped the EXIST
 # query for the authenticated sessions into a sequential scan over the auth_attempts.
@@ -73,7 +75,7 @@ def _store_layout(key: tuple[Any, ...], layout: Layout) -> Layout:
 
 def _set_work_mem(db: DbSession) -> None:
     """Raise work_mem for the layout pass: at the default its sort spills about
-    50 MB and both hash joins run 8 batches. The value is a module constant.
+    50 MB. The value is a module constant.
     """
     db.execute(text(f"SET LOCAL work_mem = '{_BUILD_WORK_MEM}'"))
 
@@ -105,10 +107,11 @@ def _build_in_slot(
         _build_slot.release()
 
 
-def _rebuild_layout(
+def rebuild_layout(
     key: tuple[Any, ...],
     build: Callable[[DbSession], Layout],
     factory: sessionmaker[DbSession],
+    wait: float = 0,
 ) -> None:
     try:
         # thread cannot reuse reuest's db session
@@ -116,15 +119,11 @@ def _rebuild_layout(
         # that's why a factory is set up and session close
         # once with: is done
         with factory() as db:
-            # attempt to take the process's single build slot if other build holds
-            # it - gives up immediately and returns none
-            layout = _build_in_slot(db, build, 0)
-        # on success swap the fresh layout into cache under lock
-        # needs LRU bump and eviction; on none - slot busy
-        # it also might be OperationalError from _build_in_slot
-        # keeps stale entry in place
-        if layout is not None:
-            _store_layout(key, layout)
+            # attempt to take the process's single build slot in case other
+            # build holds it;
+            # gives up after `wait` and returns none stored before the slot is
+            # released - request waiting for the slot finds it and doesn't build
+            _build_in_slot(db, lambda d: _store_layout(key, build(d)), wait)
     except Exception:
         _log.exception("session layout rebuild failed")
     finally:
@@ -175,9 +174,15 @@ def cached_layout(
 
     # cache miss, and this process is building (leader)
     if leader is not None:
+
+        def build_unless_stored(d: DbSession) -> Layout:
+            with _layouts_lock:
+                stored = _layouts.get(key)
+            return build(d) if stored is None else stored
+
         try:
-            # wait up to 5 seconds for the slot - then pass
-            layout = _build_in_slot(db, build, _LAYOUT_WAIT_S)
+            # wait up to _LAYOUT_WAIT_S for the slot - then pass
+            layout = _build_in_slot(db, build_unless_stored, _LAYOUT_WAIT_S)
             return None if layout is None else _store_layout(key, layout)
         finally:
             with _layouts_lock:
@@ -188,7 +193,7 @@ def cached_layout(
     # right before the return - so that still the stale one is returned
     if stale:
         threading.Thread(
-            target=_rebuild_layout,
+            target=rebuild_layout,
             args=(key, build, get_session_factory()),
             daemon=True,
         ).start()
