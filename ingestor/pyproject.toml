@@ -12,14 +12,14 @@ dependencies = [
     "pydantic>=2.14.4,<3",
     "geoip2>=5.4.0,<6",
     "maxminddb>=3.2.0,<4",
-    "prometheus-client>=0.26.0,<1",
+    "prometheus-client>=0.27.0,<1",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.17.7",
+    "ruff>=0.17.8",
     "pyright>=1.1.414",
 ]
 
