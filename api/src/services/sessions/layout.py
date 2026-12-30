@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from itertools import accumulate
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session as DbSession
 
 from src.services.sessions.common import RUN_MIN
@@ -217,112 +217,48 @@ def build_layout(
     # Attaching the story hash. It matches identical sessions.
     k = stmt.add_columns(story(as_of).label("story")).subquery("k")
 
-    # k is already ordered; this is a regular list, something like this:
-    # [desc(k.c.o0), desc(k.c.o1)]
-    # window functions need enforcing the row sequence snapshot is operating on
+    # k is already ordered; the window functions need that order spelled out
     window_row_order = order_clauses([k.c[f"o{i}"] for i in range(len(keys))], keys)
 
-    # window pass:
-    # one row per session, in order enforced by window_row_order rules
+    # A run is RUN_MIN or more neighbours with the same story. Its first session has a
+    # different story above it and the same one in the next RUN_MIN - 1 rows; its last
+    # session is the mirror image. Looking only that far keeps the pass streaming:
+    # anything that needs the whole list at once spills it to disk.
+    def shifted(shift: Any, by: int) -> Any:
+        return shift(k.c.story, by).over(order_by=window_row_order)
+
+    near = range(1, RUN_MIN)
     b = select(
-        # numbering the rows, 0 based (-1); `pos` is the snapshot position
-        (func.row_number().over(order_by=window_row_order) - 1).label("pos"),
-        # size of the whole result set; if we have 12 items - 12 in each row
-        func.count().over().label("total"),
-        # compare each session story
-        k.c.story.is_distinct_from(
-            # with it's predecessor
-            func.lag(k.c.story).over(order_by=window_row_order)
-            # `brk` is true when streak breaks and a different hash starts
-        ).label("brk"),
-        # carried along the operation, so that checkpoint reader may pick the id
-        # at given positions - say at 0, 1000, 2000, ...
         k.c.sid,
-        # defining this query as common table expression, since it will be read
-        # again in case referenced more than once it's output is written as a
-        # temporary result, so readers don't cause recomputing
-    ).cte("b")
+        # snapshot position, 0 based
+        (func.row_number().over(order_by=window_row_order) - 1).label("pos"),
+        and_(
+            k.c.story.is_distinct_from(shifted(func.lag, 1)),
+            *(k.c.story == shifted(func.lead, i) for i in near),
+        ).label("first"),
+        and_(
+            k.c.story.is_distinct_from(shifted(func.lead, 1)),
+            *(k.c.story == shifted(func.lag, i) for i in near),
+        ).label("last"),
+    ).subquery("b")
 
-    # Stage isl: the islands. Keeping only the break rows and measuring each to
-    # the next break gives every maximal stretch of equal stories with its start
-    # and size. The last island has no next break and runs to `total`.
-    isl = (
+    at_checkpoint = b.c.pos % _CHECKPOINT_EVERY == 0
+    starts, ends, total, checkpoint_pos, checkpoint_ids = db.execute(
         select(
-            # start of the island (first session 'see more' will be folded into)
-            b.c.pos,
-            # size of the entire result - for the final query
-            b.c.total,
-            (
-                func.coalesce(
-                    # lead corresponds to the *next* row in the window order;
-                    # this query is constrained by `brk` true, so next record
-                    # is the next island's start - first position that no longer
-                    # blongs to previous island
-                    func.lead(b.c.pos).over(order_by=b.c.pos),
-                    # for the last island there is no next island, lead is null
-                    # in such case; total means that the last island ends where
-                    # the list ends
-                    b.c.total,
-                )
-                # substracting the start of the current island from the start of the
-                # returns its size
-                - b.c.pos
-            ).label("size"),
+            func.array_agg(b.c.pos).filter(b.c.first),
+            func.array_agg(b.c.pos).filter(b.c.last),
+            func.count(),
+            func.array_agg(b.c.pos).filter(at_checkpoint),
+            func.array_agg(b.c.sid).filter(at_checkpoint),
         )
-        # keeps only the recirds for which the story changed
-        # it is the first session into which 'see more' will be folded
-        .where(b.c.brk)
-        .subquery("isl")
-    )
-    # Only islands long enough to fold are runs. Most islands are singletons,
-    # so filtering here keeps the layout proportional to the runs, not the rows.
-
-    # fold only the islands that are larger or equal to RUN_MIN
-    will_fold = isl.c.size >= RUN_MIN
-
-    # Checkpoint ids, read straight from the window pass. ORDER BY pos is what
-    # makes the array index meaningful: the i-th id is the session at position
-    # i * _CHECKPOINT_EVERY.
-
-    # checkpoint ids - read from the window pass
-    checkpoints = (
-        select(
-            # collapse those multiples into one Postgres array of session ids,
-            # in a position order
-            func.array_agg(
-                b.c.sid,
-                # this ensures element order
-                order_by=b.c.pos,
-            )
-        )
-        # rows only being multiples of _CHECKPOINT_EVERY
-        .where(b.c.pos % _CHECKPOINT_EVERY == 0)
-        # select returns a single value - array of sids in order for each checkpoint
-        .scalar_subquery()
-    )
-
-    # a single row is returned:
-    # starts - array of positions where islands start
-    # sizes - size of each island
-    # total - all rows
-    # checkpoint_ids - exact session ids, positions of which are i * _CHECKPOINT_EVERY
-    starts, sizes, total, checkpoint_ids = db.execute(
-        select(
-            # gather the starting point of each island, filters for foldable ones
-            func.array_agg(isl.c.pos).filter(will_fold),
-            # gather the size of each island, while filters for foldable ones
-            func.array_agg(isl.c.size).filter(will_fold),
-            # the same value for each row, every ouput must be aggregate
-            func.max(isl.c.total),
-            # array of checkpoint of ids
-            checkpoints,
-        )
-        # ensuring only one row is returned
     ).one()
 
-    # two arrays pair up by index, but array_agg without order by doesn't ensure order
-    # sorting pairs by the start, ensures snapshot order for the bisect
-    runs = sorted(zip(starts or [], sizes or [], strict=True))
+    # Runs do not overlap, so the i-th start belongs to the i-th end. Sorted here: an
+    # ORDER BY inside array_agg makes Postgres sort every session first.
+    runs = [
+        (start, end - start + 1)
+        for start, end in zip(sorted(starts or []), sorted(ends or []), strict=True)
+    ]
 
     # hidden count - a run of n shows one row and hides n - 1
     hidden = list(accumulate(n - 1 for _, n in runs))
@@ -350,12 +286,12 @@ def build_layout(
 
     return Layout(
         as_of=as_of,  # snapshot moment
-        total=total or 0,  # sessions in the snapshot
+        total=total,  # sessions in the snapshot
         rows_before=rows_before,  # visual display row, excluding hidden items
         hidden=hidden,  # sessions hidden within this series
         built_at=time.monotonic(),  # for cache's TTL
         # snapshot position, session_id
-        checkpoints=[
-            (i * _CHECKPOINT_EVERY, sid) for i, sid in enumerate(checkpoint_ids or [])
-        ],
+        checkpoints=sorted(
+            zip(checkpoint_pos or [], checkpoint_ids or [], strict=True)
+        ),
     )
