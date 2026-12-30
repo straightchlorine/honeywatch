@@ -178,7 +178,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1024M
+          memory: 1536M
           cpus: "1.5"
           pids: 50
     logging:
