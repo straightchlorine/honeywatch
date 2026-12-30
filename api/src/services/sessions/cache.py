@@ -41,15 +41,13 @@ _LAYOUT_CACHE_SIZE = 64
 _LAYOUT_WAIT_S = 10.0
 _build_slot = threading.BoundedSemaphore(1)
 
-# Default 4MB the pass spills: a sort without an index writes about 50MB.
+# Only sort=country still sorts, no index gives its order. At 1.3M sessions that takes
+# between 128 and 192 MB; with less it goes through temporary files on disk, on every
+# warm-up. One pass runs at a time, next to a container limit of 1.5GB.
 #
-# It was measured for 884k session copy and 128MB turned out to be enough to make
-# that sort an in-memory quicksort.
-# Two concurrent builds peak at about 570MB of memory against containers 1.5GB cap.
-# Page query is still left at default - raising the work_mem flipped the EXIST
-# query for the authenticated sessions into a sequential scan over the auth_attempts.
-# It made everything slower, even though the deep pages got significantly faster.
-_BUILD_WORK_MEM = "128MB"
+# Page queries stay at the default: raising it there flipped the EXISTS on
+# auth_attempts to a sequential scan, which made everything slower.
+_BUILD_WORK_MEM = "256MB"
 
 _layouts: OrderedDict[tuple[Any, ...], Layout] = OrderedDict()
 _layouts_lock = threading.Lock()
@@ -76,8 +74,8 @@ def _store_layout(key: tuple[Any, ...], layout: Layout) -> Layout:
 
 
 def _set_work_mem(db: DbSession) -> None:
-    """Raise work_mem for the layout pass: at the default its sort spills about
-    50 MB. The value is a module constant.
+    """Raise work_mem for the layout pass, see _BUILD_WORK_MEM. The value is a module
+    constant.
     """
     db.execute(text(f"SET LOCAL work_mem = '{_BUILD_WORK_MEM}'"))
 

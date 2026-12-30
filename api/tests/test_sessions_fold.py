@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 from urllib.parse import urlencode
 
 import pytest
+from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -649,3 +650,34 @@ def test_a_waiting_request_builds_before_the_warmer_goes_on(
     warmer.join(5)
     assert order[1] == "request"
     assert len(order) == 6
+
+
+def test_the_layout_pass_does_not_spill_to_disk(db_session: Session) -> None:
+    """It runs every few minutes over every session: buffering the whole list, as a
+    CTE read twice or a count(*) OVER () does, wrote about 1 GB to disk per warm-up."""
+    db_session.execute(
+        text("""
+        INSERT INTO sessions (id, src_ip, src_port, dst_port, protocol, started_at)
+        SELECT 'spill' || n, '192.0.2.1', 1, 22, 'ssh',
+               timestamptz '2026-01-01' + n * interval '1 minute'
+        FROM generate_series(1, 5000) AS n
+    """)
+    )
+    seen: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cur: Any, sql: str, params: Any, *_: Any) -> None:
+        seen.append((sql, params))
+
+    connection = db_session.connection()
+    event.listen(connection, "before_cursor_execute", record)
+    built = layout.build_layout(db_session, [], "recent", "desc")
+    event.remove(connection, "before_cursor_execute", record)
+    assert built.total == 5000
+
+    db_session.execute(text("SET LOCAL work_mem = '64kB'"))
+    db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    db_session.execute(text("SET LOCAL enable_sort = off"))
+    [(sql, params)] = seen
+    cursor = connection.connection.cursor()
+    cursor.execute(f"EXPLAIN (ANALYZE, BUFFERS) {sql}", params)
+    assert "temp" not in "\n".join(row[0] for row in cursor.fetchall())
