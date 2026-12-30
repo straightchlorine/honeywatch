@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session as DbSession
 
 from src.models.client_fingerprint import ClientFingerprint
 from src.models.session import Session
-from src.models.ssh_client import SshClient
 from src.services.redact import redact_ips
 from src.services.stats.common import DEFAULT_TOP_N
 from src.services.types import FingerprintDict, SshClientDict
@@ -17,11 +16,11 @@ def ssh_clients(db: DbSession, top_n: int = DEFAULT_TOP_N) -> list[SshClientDict
     """Top-N SSH client versions by session count (excludes NULL versions)."""
     stmt = (
         select(
-            SshClient.client_version,
+            Session.client_version,
             func.count().label("sessions"),
         )
-        .where(SshClient.client_version.isnot(None))
-        .group_by(SshClient.client_version)
+        .where(Session.client_version.isnot(None))
+        .group_by(Session.client_version)
         .order_by(func.count().desc())
         .limit(top_n)
     )

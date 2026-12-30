@@ -125,7 +125,8 @@ def top_credentials(
             Session.src_ip == any_(cast([str(ip) for ip in ips], ARRAY(INET)))
         )
     if outcome == "success":
-        stmt = stmt.where(AuthAttempt.success.is_(True))
+        # Not is_(True): only a bare `success` matches the partial index on it.
+        stmt = stmt.where(AuthAttempt.success)
     elif outcome == "failed":
         stmt = stmt.where(AuthAttempt.success.is_(False))
 
@@ -172,7 +173,7 @@ def auth_outcomes(db: DbSession) -> AuthOutcomesDict:
             .label("total"),
             select(func.count())
             .select_from(AuthAttempt)
-            .where(AuthAttempt.success.is_(True))
+            .where(AuthAttempt.success)
             .scalar_subquery()
             .label("successful"),
             select(func.count())

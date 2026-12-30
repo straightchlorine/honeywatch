@@ -99,7 +99,7 @@ def get_sessions_paginated(
         q=q, country=country, category=category, has=has, sha256=sha256
     )
     count_stmt = (
-        select(func.count(Session.id))
+        select(func.count())
         .select_from(Session)
         .outerjoin(GeoLocation, GeoLocation.ip == Session.src_ip)
         .where(*conditions)

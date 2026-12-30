@@ -1,11 +1,15 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import event, text
+from sqlalchemy.orm import Session
+
 from src.models.auth_attempt import AuthAttempt
 from src.models.direct_tcpip import DirectTcpipRequest
 from src.models.download import Download
 from src.models.geo_location import GeoLocation
 from src.models.session import Session as HoneypotSession
+from src.services.stats import credentials
 from tests.conftest import LONG_PASSWORD, make_counter_session
 
 
@@ -1171,3 +1175,28 @@ def test_tcpip_destinations_survive_junk_destination(
     db_session.flush()
 
     assert client.get("/api/v1/stats/tcpip-destinations").status_code == 200
+
+
+def test_accepted_logins_are_read_from_their_index(
+    db_session: Session, seed_data: Any
+) -> None:
+    """`success IS TRUE` does not match the partial index: the whole table is read."""
+    del seed_data
+    seen: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cur: Any, sql: str, params: Any, *_: Any) -> None:
+        seen.append((sql, params))
+
+    connection = db_session.connection()
+    event.listen(connection, "before_cursor_execute", record)
+    credentials.top_credentials(db_session, outcome="success")
+    credentials.auth_outcomes(db_session)
+    event.remove(connection, "before_cursor_execute", record)
+
+    db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    cursor = connection.connection.cursor()
+    assert len(seen) == 2
+    for sql, params in seen:
+        cursor.execute(f"EXPLAIN {sql}", params)
+        plan = "\n".join(row[0] for row in cursor.fetchall())
+        assert "ix_auth_attempts_worked_creds" in plan

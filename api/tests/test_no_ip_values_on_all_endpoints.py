@@ -25,7 +25,6 @@ from src.models.direct_tcpip import DirectTcpipRequest
 from src.models.download import Download
 from src.models.geo_location import GeoLocation
 from src.models.session import Session as HoneypotSession
-from src.models.ssh_client import SshClient
 
 # Documentation-range addresses (RFC 5737 / 3849) so a hit is unmistakably ours.
 LEAK_V4 = "203.0.113.77"
@@ -51,6 +50,7 @@ def leaky_seed(db_session: Session) -> dict[str, Any]:
         protocol="ssh",
         started_at=now,
         sensor="sensor-1",
+        client_version=f"MGLNDD_{LEAK_V4}_22",
     )
     db_session.add(sess)
     db_session.flush()
@@ -103,7 +103,6 @@ def leaky_seed(db_session: Session) -> dict[str, Any]:
                 sha256="f" * 64,
                 timestamp=now,
             ),
-            SshClient(session_id="leak-001", client_version=f"MGLNDD_{LEAK_V4}_22"),
             DirectTcpipRequest(
                 session_id="leak-001",
                 dst_ip=f"{LEAK_V4}.nip.io",

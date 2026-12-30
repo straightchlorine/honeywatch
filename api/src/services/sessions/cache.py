@@ -28,7 +28,9 @@ _log = logging.getLogger(__name__)
 # for any per_page.
 # Stale entry is still served (as_of snapshot moment), while background thread
 # rebuilds.
-_LAYOUT_TTL_S = 60.0
+# Longer than one round of the warmer (pages._WARM_EVERY_S plus its passes), or every
+# visit in between would start another pass.
+_LAYOUT_TTL_S = 360.0
 _LAYOUT_CACHE_SIZE = 64
 
 # One pas at a time per process:
@@ -43,7 +45,7 @@ _build_slot = threading.BoundedSemaphore(1)
 #
 # It was measured for 884k session copy and 128MB turned out to be enough to make
 # that sort an in-memory quicksort.
-# Two concurrent builds peak at about 570MB of memory against containers 1GB cap.
+# Two concurrent builds peak at about 570MB of memory against containers 1.5GB cap.
 # Page query is still left at default - raising the work_mem flipped the EXIST
 # query for the authenticated sessions into a sequential scan over the auth_attempts.
 # It made everything slower, even though the deep pages got significantly faster.
